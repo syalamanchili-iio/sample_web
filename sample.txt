@@ -1,0 +1,473 @@
+import java.util.Map;
+
+import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.context.annotation.PropertySource;
+import org.springframework.stereotype.Component;
+
+@Component
+@PropertySource(value = "classpath:config.yaml", factory = YamlPropertySourceFactory.class)
+@ConfigurationProperties(prefix = "test")
+public class AppConfig {
+    private String rootEntity;
+    private String rootPath;
+    private Map<String, EntityConfig> entities;
+
+    public String getRootEntity() {
+        return rootEntity;
+    }
+
+    public void setRootEntity(String rootEntity) {
+        this.rootEntity = rootEntity;
+    }
+
+    public String getRootPath() {
+        return rootPath;
+    }
+
+    public void setRootPath(String rootPath) {
+        this.rootPath = rootPath;
+    }
+
+    public Map<String, EntityConfig> getEntities() {
+        return entities;
+    }
+
+    public void setEntities(Map<String, EntityConfig> entities) {
+        this.entities = entities;
+    }
+    
+}
+
+-------------------------------------------------------------------------
+
+import java.util.Map;
+
+public class ChildConfig {
+	
+    private String entity;
+    private String association;
+    private Map<String, String> edgeProperties;
+
+    public String getEntity() {
+        return entity;
+    }
+
+    public void setEntity(String entity) {
+        this.entity = entity;
+    }
+
+    public String getAssociation() {
+        return association;
+    }
+
+    public void setAssociation(String association) {
+        this.association = association;
+    }
+
+    public Map<String, String> getEdgeProperties() {
+        return edgeProperties;
+    }
+
+    public void setEdgeProperties(Map<String, String> edgeProperties) {
+        this.edgeProperties = edgeProperties;
+    }
+}
+
+-------------------------------------------------------------------------
+import java.util.List;
+import java.util.Map;
+
+public class EntityConfig {
+    private List<String> idFields;
+    private Map<String, String> vertexFields;
+    private Map<String, ChildConfig> children;
+
+    public List<String> getIdFields() {
+        return idFields;
+    }
+
+    public void setIdFields(List<String> idFields) {
+        this.idFields = idFields;
+    }
+
+    public Map<String, String> getVertexFields() {
+        return vertexFields;
+    }
+
+    public void setVertexFields(Map<String, String> vertexFields) {
+        this.vertexFields = vertexFields;
+    }
+
+    public Map<String, ChildConfig> getChildren() {
+        return children;
+    }
+
+    public void setChildren(Map<String, ChildConfig> children) {
+        this.children = children;
+    }
+}
+
+-------------------------------------------------------------------------
+import org.springframework.beans.factory.config.YamlPropertiesFactoryBean;
+import org.springframework.core.env.PropertiesPropertySource;
+import org.springframework.core.env.PropertySource;
+import org.springframework.core.io.support.EncodedResource;
+import org.springframework.core.io.support.PropertySourceFactory;
+
+import java.io.IOException;
+import java.util.Properties;
+
+public class YamlPropertySourceFactory implements PropertySourceFactory {
+    @Override
+    public PropertySource<?> createPropertySource(String name, EncodedResource resource) throws IOException {
+        YamlPropertiesFactoryBean factory = new YamlPropertiesFactoryBean();
+        factory.setResources(resource.getResource());
+        Properties properties = factory.getObject();
+        return new PropertiesPropertySource(resource.getResource().getFilename(), properties);
+    }
+}
+-------------------------------------------------------------------------
+
+package io.infinitude.transform.service;
+
+
+
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.zip.CRC32;
+
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Service;
+
+import com.jayway.jsonpath.DocumentContext;
+import com.jayway.jsonpath.JsonPath;
+
+import io.infinitude.transform.config.AppConfig;
+import io.infinitude.transform.config.ChildConfig;
+import io.infinitude.transform.config.EntityConfig;
+
+@Service
+public class JsonToGraphService {
+
+    @Autowired
+    private AppConfig config;
+
+    public Map<String, Object> convertJsonToGraph(String inputJson) {
+        DocumentContext doc = JsonPath.parse(inputJson);
+        Object root = doc.read(config.getRootPath());
+        List<Map<String, Object>> rootList;
+        if (root instanceof List) {
+            rootList = (List<Map<String, Object>>) root;
+        } else if (root instanceof Map) {
+            rootList = Collections.singletonList((Map<String, Object>) root);
+        } else {
+            throw new IllegalArgumentException("Invalid root structure");
+        }
+
+        Map<String, List<Map<String, Object>>> tempResult = new HashMap<>();
+        for (Map<String, Object> rootNode : rootList) {
+            processNode(rootNode, config.getRootEntity(), null, null, null, tempResult, config.getEntities());
+        }
+
+        // Convert to Gremlin-compatible format
+        List<Map<String, Object>> vertices = new ArrayList<>();
+        for (Map.Entry<String, List<Map<String, Object>>> entry : tempResult.entrySet()) {
+            if (!entry.getKey().equals("edges")) {
+                String label = entry.getKey();
+                for (Map<String, Object> vertex : entry.getValue()) {
+                    Map<String, Object> gremlinVertex = new HashMap<>();
+                    gremlinVertex.put("type", "Vertex");
+                    gremlinVertex.put("id", vertex.get("id"));
+                    gremlinVertex.put("label", label);
+                    Map<String, Object> properties = new HashMap<>();
+                    for (Map.Entry<String, Object> prop : vertex.entrySet()) {
+                        if (!prop.getKey().equals("id")) {
+                            properties.put(prop.getKey(), prop.getValue());
+                        }
+                    }
+                    gremlinVertex.put("properties", properties);
+                    vertices.add(gremlinVertex);
+                }
+            }
+        }
+
+        List<Map<String, Object>> edges = tempResult.getOrDefault("edges", Collections.emptyList());
+        List<Map<String, Object>> gremlinEdges = new ArrayList<>();
+        for (Map<String, Object> edge : edges) {
+            Map<String, Object> gremlinEdge = new HashMap<>();
+            gremlinEdge.put("type", "Edge");
+            gremlinEdge.put("id", computeEdgeId(edge));
+            gremlinEdge.put("label", edge.get("label"));
+            gremlinEdge.put("outV", edge.get("from"));
+            gremlinEdge.put("inV", edge.get("to"));
+            Map<String, Object> properties = new HashMap<>();
+            for (Map.Entry<String, Object> prop : edge.entrySet()) {
+                if (!prop.getKey().equals("from") && !prop.getKey().equals("to") && !prop.getKey().equals("label")) {
+                    properties.put(prop.getKey(), prop.getValue());
+                }
+            }
+            gremlinEdge.put("properties", properties);
+            gremlinEdges.add(gremlinEdge);
+        }
+
+        Map<String, Object> result = new HashMap<>();
+        result.put("vertices", vertices);
+        result.put("edges", gremlinEdges);
+        return result;
+    }
+
+    private void processNode(Map<String, Object> node, String entityName, Long parentId, String association,
+                             Map<String, String> edgeProperties, Map<String, List<Map<String, Object>>> tempResult,
+                             Map<String, EntityConfig> entities) {
+        EntityConfig entityConfig = entities.get(entityName);
+        if (entityConfig == null) {
+            throw new IllegalArgumentException("No config for entity: " + entityName);
+        }
+
+        long id = computeId(node, entityConfig.getIdFields());
+
+        Map<String, Object> vertex = new HashMap<>();
+        vertex.put("id", id);
+
+        // Process vertex fields from configuration
+        Map<String, String> vertexFields = entityConfig.getVertexFields();
+        if (vertexFields != null) {
+            DocumentContext nodeContext = JsonPath.parse(node);
+            for (Map.Entry<String, String> field : vertexFields.entrySet()) {
+                String fieldName = field.getKey();
+                String path = field.getValue();
+                try {
+                    String jsonPath = path.startsWith("$.") ? path.substring(2) : path;
+                    Object value = nodeContext.read(jsonPath);
+                    if (value != null && !(value instanceof List || value instanceof Map)) {
+                        vertex.put(fieldName, value);
+                    }
+                } catch (Exception e) {
+                    vertex.put(fieldName, null);
+                }
+            }
+        }
+
+        List<Map<String, Object>> vertices = tempResult.computeIfAbsent(entityName, k -> new ArrayList<>());
+        vertices.add(vertex);
+
+        if (parentId != null && association != null) {
+            Map<String, Object> edge = new HashMap<>();
+            edge.put("from", parentId);
+            edge.put("to", id);
+            edge.put("label", association);
+            if (edgeProperties != null) {
+                DocumentContext nodeContext = JsonPath.parse(node);
+                for (Map.Entry<String, String> prop : edgeProperties.entrySet()) {
+                    String propName = prop.getKey();
+                    String path = prop.getValue();
+                    try {
+                        if (path.startsWith("$.")) {
+                            String jsonPath = path.substring(2);
+                            Object propValue = nodeContext.read(jsonPath);
+                            edge.put(propName, propValue);
+                        } else {
+                            edge.put(propName, path);
+                        }
+                    } catch (Exception e) {
+                        edge.put(propName, null);
+                    }
+                }
+            }
+            List<Map<String, Object>> edges = tempResult.computeIfAbsent("edges", k -> new ArrayList<>());
+            edges.add(edge);
+        }
+
+        Map<String, ChildConfig> children = entityConfig.getChildren();
+        if (children != null) {
+            for (Map.Entry<String, ChildConfig> childEntry : children.entrySet()) {
+                String field = childEntry.getKey();
+                ChildConfig childConfig = childEntry.getValue();
+                Object childObj = node.get(field);
+                if (childObj == null) {
+                    continue;
+                }
+                List<Map<String, Object>> childList;
+                if (childObj instanceof List) {
+                    childList = (List<Map<String, Object>>) childObj;
+                } else if (childObj instanceof Map) {
+                    childList = Collections.singletonList((Map<String, Object>) childObj);
+                } else {
+                    continue;
+                }
+                for (Map<String, Object> childNode : childList) {
+                    processNode(childNode, childConfig.getEntity(), id, childConfig.getAssociation(),
+                            childConfig.getEdgeProperties(), tempResult, entities);
+                }
+            }
+        }
+    }
+
+    private long computeId(Map<String, Object> node, List<String> idFields) {
+        CRC32 crc = new CRC32();
+        StringBuilder sb = new StringBuilder();
+        for (String field : idFields) {
+            Object val = node.get(field);
+            sb.append(val != null ? val.toString() : "").append("|");
+        }
+        crc.update(sb.toString().getBytes(StandardCharsets.UTF_8));
+        return crc.getValue();
+    }
+
+    private String computeEdgeId(Map<String, Object> edge) {
+        CRC32 crc = new CRC32();
+        StringBuilder sb = new StringBuilder();
+        sb.append(edge.get("from")).append("|");
+        sb.append(edge.get("to")).append("|");
+        sb.append(edge.get("label"));
+        crc.update(sb.toString().getBytes(StandardCharsets.UTF_8));
+        return String.valueOf(crc.getValue());
+    }
+}
+
+-------------------------------------------------------------------------
+
+import java.util.Map;
+
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+public class ConverterController {
+
+    @Autowired
+    private JsonToGraphService jsonToGraphService;
+
+    @PostMapping("/convert")
+    public ResponseEntity<Map<String, Object>> convert(@RequestBody String json) {
+        Map<String, Object> result = jsonToGraphService.convertJsonToGraph(json);
+        return ResponseEntity.ok(result);
+    }
+}
+-------------------------------------------------------------------------
+
+test:
+  rootEntity: person
+  rootPath: $.person
+  entities:
+    person:
+      idFields:
+        - name
+        - age
+      vertexFields:
+        name: $.name
+        age: $.age
+      children:
+        addresses:
+          entity: address
+          association: livesAt
+          edgeProperties:
+            type: residential
+            since: $.moveInDate
+    address:
+      idFields:
+        - street
+        - city
+      vertexFields:
+        street: $.street
+        city: $.city
+        ownership: $.ownership
+      children:
+        contacts:
+          entity: contact
+          association: hasContact
+          edgeProperties:
+            priority: $.priority
+        rooms:
+          entity: room
+          association: hasRoom
+          edgeProperties:
+            purpose: $.roomPurpose
+    contact:
+      idFields:
+        - number
+        - contactType
+      vertexFields:
+        number: $.number
+        contactType: $.contactType
+        priority: $.priority
+    room:
+      idFields:
+        - name
+        - size
+      vertexFields:
+        name: $.name
+        size: $.size
+        renovated: $.renovated
+
+-------------------------------------------------------------------------
+
+{
+  "person": {
+    "name": "John",
+    "age": 30,
+    "addresses": [
+      {
+        "street": "123 Main",
+        "city": "Anytown",
+        "moveInDate": "2023-01-15",
+        "ownership": true,
+        "contacts": [
+          {
+            "number": "123-456",
+            "contactType": "primary",
+            "priority": 1
+          },
+          {
+            "number": "789-012",
+            "contactType": "secondary",
+            "priority": 2
+          }
+        ],
+        "rooms": [
+          {
+            "name": "Living Room",
+            "size": 200,
+            "roomPurpose": "entertainment",
+            "renovated": false
+          },
+          {
+            "name": "Kitchen",
+            "size": 150,
+            "roomPurpose": "cooking",
+            "renovated": true
+          }
+        ]
+      },
+      {
+        "street": "456 Elm",
+        "city": "Othertown",
+        "moveInDate": "2024-06-01",
+        "ownership": false,
+        "contacts": [
+          {
+            "number": "345-678",
+            "contactType": "primary",
+            "priority": 1
+          }
+        ],
+        "rooms": [
+          {
+            "name": "Bedroom",
+            "size": 180,
+            "roomPurpose": "sleeping",
+            "renovated": true
+          }
+        ]
+      }
+    ]
+  }
+}
